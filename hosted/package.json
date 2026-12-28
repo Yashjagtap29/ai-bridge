@@ -1,0 +1,1 @@
+{"description":"Shared memory for Claude, ChatGPT, and Muse — an OAuth-protected MCP server","engines":{"node":">=22"},"name":"ai-bridge","private":true,"scripts":{"start":"node app.mjs","test":"node --test test/*.test.mjs"},"type":"module","version":"1.0.0"}

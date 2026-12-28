@@ -1,0 +1,4 @@
+.admin_token
+__pycache__/
+*.db
+.env
