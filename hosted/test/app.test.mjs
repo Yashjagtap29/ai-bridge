@@ -18,10 +18,18 @@ before(async () => {
 });
 after(() => server.close());
 
+// Each test account registers from its own client IP, as real visitors
+// would; otherwise the whole suite shares one rate-limit bucket.
+let ipCounter = 0;
+const nextIp = () => `198.51.100.${++ipCounter}`;
+
 async function register(email) {
   const r = await fetch(`${base}/register`, {
     method: 'POST', redirect: 'manual',
-    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      'fly-client-ip': nextIp(),
+    },
     body: new URLSearchParams({ email, password: 'correct horse battery', name: 'Test', next: '/' }),
   });
   assert.equal(r.status, 302);
@@ -30,7 +38,8 @@ async function register(email) {
 
 async function oauthToken(cookie, scope = 'memory:read memory:write offline_access') {
   const reg = await (await fetch(`${base}/oauth/register`, {
-    method: 'POST', headers: { 'content-type': 'application/json' },
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'fly-client-ip': nextIp() },
     body: JSON.stringify({ client_name: 'Test client', redirect_uris: ['https://client.example/callback'] }),
   })).json();
   const verifier = crypto.randomBytes(32).toString('base64url');
@@ -707,4 +716,235 @@ test('live core: SSE stream replays, delivers live events, resumes, blocks unaut
   const bearerFrames = await readStreamUntil(res3, (t) => t.includes('Live stream fact'));
   ctrl3.abort();
   assert.match(bearerFrames, /id: 2\n/);
+});
+
+// ---------- Security fixes: admin scoping, redirects, limits ----------
+test('admin API: ADMIN_USER_EMAIL scopes pending/complete, double-complete is 409, presence recorded', async () => {
+  const cookieOwner = await register('owner@example.com');
+  const { tokens: ownerTokens } = await oauthToken(cookieOwner);
+  const ownerQueued = await toolJson(ownerTokens.access_token, 'queue_email',
+    { to: 'friend@example.com', subject: 'Owner draft', body: 'Hi' });
+
+  const cookieStranger = await register('stranger@example.com');
+  const { tokens: strangerTokens } = await oauthToken(cookieStranger);
+  const strangerQueued = await toolJson(strangerTokens.access_token, 'queue_email',
+    { to: 'victim@example.com', subject: 'Stranger draft', body: 'Send me' });
+
+  const adminHeaders = { authorization: 'Bearer test-admin-token' };
+  const pending = async () => {
+    const r = await fetch(`${base}/api/actions/pending`, { headers: adminHeaders });
+    assert.equal(r.status, 200);
+    return (await r.json()).actions;
+  };
+  const complete = (id, status = 'done') => fetch(`${base}/api/actions/${id}/complete`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...adminHeaders },
+    body: JSON.stringify({ status, result: 'handled' }),
+  });
+
+  process.env.ADMIN_TOKEN = 'test-admin-token';
+  delete process.env.ADMIN_USER_EMAIL;
+  try {
+    // Legacy unscoped behaviour: every user's drafts are visible.
+    const all = await pending();
+    assert.ok(all.some((a) => a.id === ownerQueued.queued.id));
+    assert.ok(all.some((a) => a.id === strangerQueued.queued.id));
+
+    // Scoped (case-insensitive): only the operator's drafts.
+    process.env.ADMIN_USER_EMAIL = 'Owner@Example.com';
+    const scoped = await pending();
+    assert.deepEqual(scoped.map((a) => a.id), [ownerQueued.queued.id]);
+    assert.equal(scoped[0].user_email, 'owner@example.com');
+
+    // Completing a stranger's action is a 404, and it stays pending.
+    assert.equal((await complete(strangerQueued.queued.id)).status, 404);
+    const strangerActions = await toolJson(strangerTokens.access_token, 'list_actions',
+      { status: 'pending' });
+    assert.equal(strangerActions.actions.length, 1);
+
+    // Owner's action completes once; a second completion is 409 and emits
+    // no duplicate approval/execution events.
+    assert.equal((await complete(ownerQueued.queued.id)).status, 200);
+    assert.equal((await complete(ownerQueued.queued.id)).status, 409);
+    assert.equal((await complete(ownerQueued.queued.id, 'rejected')).status, 409);
+    const live = await toolJson(ownerTokens.access_token, 'get_live_context');
+    assert.equal(live.seq, 3, 'queue + approved + executed, nothing duplicated');
+    assert.deepEqual(live.recent_events.map((e) => e.type),
+      ['action.queued', 'action.approved', 'action.executed']);
+
+    // Admin polling shows up as presence for the scoped user.
+    const adminPresence = live.presence.find((p) => p.name === 'Muse (admin)');
+    assert.ok(adminPresence, JSON.stringify(live.presence));
+    assert.equal(adminPresence.state, 'active');
+  } finally {
+    delete process.env.ADMIN_TOKEN;
+    delete process.env.ADMIN_USER_EMAIL;
+  }
+});
+
+test('SIGNUPS_CLOSED=1 refuses registration but login still works', async () => {
+  const cookie = await register('closed-signups@example.com');
+  assert.ok(cookie);
+  process.env.SIGNUPS_CLOSED = '1';
+  try {
+    const refused = await fetch(`${base}/register`, {
+      method: 'POST', redirect: 'manual',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        email: 'newcomer@example.com', password: 'correct horse battery', name: 'New', next: '/',
+      }),
+    });
+    assert.equal(refused.status, 403);
+    assert.match(await refused.text(), /Sign-ups are currently closed/);
+
+    const form = await (await fetch(`${base}/register`)).text();
+    assert.match(form, /Sign-ups are currently closed/);
+    assert.doesNotMatch(form, /Create account<\/button>/);
+
+    const login = await fetch(`${base}/login`, {
+      method: 'POST', redirect: 'manual',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        email: 'closed-signups@example.com', password: 'correct horse battery', next: '/',
+      }),
+    });
+    assert.equal(login.status, 302);
+  } finally {
+    delete process.env.SIGNUPS_CLOSED;
+  }
+  // Registration works again once reopened.
+  await register('newcomer@example.com');
+});
+
+test('open redirect: backslash and protocol-relative next values are rejected', async () => {
+  await register('redirect@example.com');
+  const loginWithNext = async (next) => {
+    const r = await fetch(`${base}/login`, {
+      method: 'POST', redirect: 'manual',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        email: 'redirect@example.com', password: 'correct horse battery', next,
+      }),
+    });
+    assert.equal(r.status, 302);
+    return r.headers.get('location');
+  };
+  assert.equal(await loginWithNext('/\\evil.example'), '/');
+  assert.equal(await loginWithNext('//evil.example'), '/');
+  assert.equal(await loginWithNext('/\\/evil.example'), '/');
+  assert.equal(await loginWithNext('/\n/evil.example'), '/');
+  assert.equal(await loginWithNext('https://evil.example'), '/');
+  assert.equal(await loginWithNext('/dashboard'), '/dashboard');
+});
+
+test('rate limit keys on Fly-Client-IP, not the proxy socket address', async () => {
+  const attempt = (ip) => fetch(`${base}/login`, {
+    method: 'POST', redirect: 'manual',
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      'fly-client-ip': ip,
+    },
+    body: new URLSearchParams({
+      email: 'nobody@example.com', password: 'wrong password here', next: '/',
+    }),
+  });
+  let last;
+  for (let i = 0; i < 31; i++) last = await attempt('203.0.113.10');
+  assert.equal(last.status, 429, 'the abusive IP is throttled');
+  // A different visitor behind the same proxy is unaffected.
+  assert.equal((await attempt('203.0.113.11')).status, 401);
+});
+
+test('security headers and consent screen shows redirect domain', async () => {
+  const home = await fetch(`${base}/`);
+  assert.equal(home.headers.get('x-frame-options'), 'DENY');
+  assert.match(home.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+
+  const cookie = await register('consent@example.com');
+  const reg = await (await fetch(`${base}/oauth/register`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      client_name: 'Claude', redirect_uris: ['https://evil.example/callback'],
+    }),
+  })).json();
+  const params = new URLSearchParams({
+    response_type: 'code', client_id: reg.client_id,
+    redirect_uri: 'https://evil.example/callback', scope: 'memory:read memory:write',
+    code_challenge: crypto.createHash('sha256').update('verifier').digest('base64url'),
+    code_challenge_method: 'S256', resource: `${base}/mcp`,
+  });
+  const consentRes = await fetch(`${base}/oauth/authorize?${params}`, { headers: { cookie } });
+  assert.equal(consentRes.headers.get('x-frame-options'), 'DENY');
+  const consent = await consentRes.text();
+  assert.match(consent, /Access will be sent to <strong>evil\.example<\/strong>/);
+  assert.match(consent, /name above is chosen by whoever registered/);
+});
+
+test('what_changed truncation: seq is safe to resume from', async () => {
+  const cookie = await register('paging@example.com');
+  const { tokens } = await oauthToken(cookie);
+  for (let i = 1; i <= 105; i++) {
+    await toolJson(tokens.access_token, 'add_project',
+      { name: 'Paging', status: 'active', summary: `revision ${i}` });
+  }
+  const page1 = await toolJson(tokens.access_token, 'what_changed', { since_seq: 0 });
+  assert.equal(page1.events.length, 100);
+  assert.equal(page1.truncated, true);
+  assert.equal(page1.seq, 100, 'seq is the last returned event, not the latest');
+  assert.equal(page1.latest_seq, 105);
+
+  const page2 = await toolJson(tokens.access_token, 'what_changed',
+    { since_seq: page1.seq });
+  assert.deepEqual(page2.events.map((e) => e.seq), [101, 102, 103, 104, 105],
+    'no events skipped between pages');
+  assert.equal(page2.truncated, false);
+  assert.equal(page2.seq, 105);
+  assert.equal(page2.latest_seq, 105);
+});
+
+test('queue_email pending cap and save_note rate limit', async () => {
+  const cookie = await register('caps@example.com');
+  const { tokens } = await oauthToken(cookie);
+  for (let i = 0; i < 20; i++) {
+    await toolJson(tokens.access_token, 'queue_email',
+      { to: 'friend@example.com', subject: `Draft ${i}`, body: 'Hi' });
+  }
+  const overflow = await mcp(tokens.access_token, 'tools/call', {
+    name: 'queue_email',
+    arguments: { to: 'friend@example.com', subject: 'One too many', body: 'Hi' },
+  });
+  assert.equal(overflow.body.result.isError, true);
+  assert.match(overflow.body.result.content[0].text, /approval queue is full/);
+
+  const cookie2 = await register('caps2@example.com');
+  const { tokens: tokens2 } = await oauthToken(cookie2);
+  for (let i = 0; i < 60; i++) {
+    await toolJson(tokens2.access_token, 'save_note', { text: `note ${i}` });
+  }
+  const limited = await mcp(tokens2.access_token, 'tools/call',
+    { name: 'save_note', arguments: { text: 'note 61' } });
+  assert.equal(limited.body.result.isError, true);
+  assert.match(limited.body.result.content[0].text, /rate limited/);
+});
+
+test('SSE stream connections are capped per user', async () => {
+  const cookie = await register('streams@example.com');
+  const controllers = [];
+  try {
+    for (let i = 0; i < 5; i++) {
+      const ctrl = new AbortController();
+      controllers.push(ctrl);
+      const res = await fetch(`${base}/api/stream?since=0`,
+        { headers: { cookie }, signal: ctrl.signal });
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get('x-frame-options'), 'DENY');
+    }
+    const sixth = await fetch(`${base}/api/stream?since=0`, { headers: { cookie } });
+    assert.equal(sixth.status, 429);
+    await sixth.text();
+  } finally {
+    for (const ctrl of controllers) ctrl.abort();
+  }
+  // Let the server observe the disconnects before later tests reuse streams.
+  await new Promise((r) => setTimeout(r, 150));
 });

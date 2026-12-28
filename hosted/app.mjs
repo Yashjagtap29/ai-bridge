@@ -20,6 +20,9 @@
 //   DB_PATH    sqlite file (default ./data/ai-bridge.db)
 //   TRUST_PROXY=1  honour x-forwarded-proto/host when BASE_URL is unset
 //   ADMIN_TOKEN    bearer token for the action-queue admin API (unset = disabled)
+//   ADMIN_USER_EMAIL  when set, the admin API only sees/completes this
+//                     user's actions (strongly recommended in production)
+//   SIGNUPS_CLOSED=1  refuse new account registration (login still works)
 
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
@@ -115,6 +118,12 @@ function send(res, code, body, headers = {}) {
     'content-type': typeof body === 'string' ? 'text/html; charset=utf-8' : 'application/json',
     'x-content-type-options': 'nosniff',
     'referrer-policy': 'no-referrer',
+    // The consent page and dashboard must never be framed (clickjacking).
+    'x-frame-options': 'DENY',
+    'content-security-policy': "frame-ancestors 'none'",
+    ...((process.env.BASE_URL || '').startsWith('https://')
+      ? { 'strict-transport-security': 'max-age=31536000; includeSubDomains' }
+      : {}),
     ...headers,
   });
   res.end(payload);
@@ -174,10 +183,20 @@ function startSession(res, userId, req) {
     `session=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${30 * 24 * 3600}${secure}`);
 }
 
-// Basic per-IP rate limit for credential endpoints.
+// Basic per-IP rate limit for credential endpoints. Behind Fly's proxy,
+// req.socket.remoteAddress is the proxy, not the visitor, so every visitor
+// would share one bucket (one attacker could lock out everyone). Fly sets
+// (and strips any client-supplied) Fly-Client-IP, so prefer it when present.
+function clientIp(req) {
+  const flyIp = req.headers['fly-client-ip'];
+  if (typeof flyIp === 'string' && flyIp.trim()) {
+    return flyIp.split(',')[0].trim().slice(0, 64);
+  }
+  return req.socket.remoteAddress || 'unknown';
+}
 const hits = new Map();
 function rateLimited(req, bucket, max = 30, windowSec = 600) {
-  const key = `${bucket}:${req.socket.remoteAddress}`;
+  const key = `${bucket}:${clientIp(req)}`;
   const t = now();
   const list = (hits.get(key) || []).filter((x) => t - x < windowSec);
   list.push(t);
@@ -424,9 +443,17 @@ async function handleAuthorize(req, res, url) {
     .map(([k, val]) => `<input type="hidden" name="${esc(k)}" value="${esc(val)}">`).join('');
   const items = v.scope.split(' ')
     .map((s) => `<li>${esc(scopeLabel[s] || s)}</li>`).join('');
+  // The client name is self-chosen at registration, so show where access
+  // will actually be sent: a lookalike "Claude" client cannot hide its
+  // redirect domain.
+  let redirectHost = '';
+  try { redirectHost = new URL(q.redirect_uri).host; } catch { /* validated earlier */ }
   send(res, 200, page('Connect', `
     <p><strong>${esc(v.client.client_name)}</strong> wants to connect to your AI Bridge memory
     as ${esc(user.email)}.</p>
+    <p>Access will be sent to <strong>${esc(redirectHost)}</strong>.
+    Only allow this if you started this connection from that service —
+    the name above is chosen by whoever registered the client.</p>
     <div class="card"><p>It will be able to:</p><ul>${items}</ul></div>
     <form method="post" action="/oauth/authorize">${hidden}
       <input type="hidden" name="csrf" value="${csrf}">
@@ -623,7 +650,7 @@ const TOOLS = [
       profile: { type: 'string', description: 'Optional profile filter for recent events' },
     } } },
   { name: 'what_changed', scope: 'memory:read',
-    description: "Ask what changed in the user's shared context since a sequence number you saw earlier (from get_live_context or publish_event). Returns newer events from all assistants, oldest first, plus the current seq. Use this to catch up instead of re-asking the user.",
+    description: "Ask what changed in the user's shared context since a sequence number you saw earlier (from get_live_context or publish_event). Returns newer events from all assistants, oldest first. The returned seq is safe to resume from: if truncated is true, call again with since_seq set to it to get the next page. Use this to catch up instead of re-asking the user.",
     inputSchema: { type: 'object', properties: {
       since_seq: { type: 'integer', description: 'Sequence number to start after' },
     }, required: ['since_seq'] } },
@@ -643,15 +670,16 @@ function actionSummary(row) {
   };
 }
 
-const publishHits = new Map(); // `${userId}:${clientId}` -> timestamps
-function publishRateLimited(userId, clientId) {
-  const key = `${userId}:${clientId || ''}`;
+const toolHits = new Map(); // `${tool}:${userId}:${clientId}` -> timestamps
+function toolRateLimited(tool, userId, clientId) {
+  const key = `${tool}:${userId}:${clientId || ''}`;
   const t = now();
-  const list = (publishHits.get(key) || []).filter((x) => t - x < 60);
+  const list = (toolHits.get(key) || []).filter((x) => t - x < 60);
   list.push(t);
-  publishHits.set(key, list);
-  return list.length > 60; // max 60 published events per minute per client
+  toolHits.set(key, list);
+  return list.length > 60; // max 60 write-tool calls per minute per client
 }
+const MAX_PENDING_ACTIONS = 20;
 
 function callTool(userId, name, args = {}, ctx = {}) {
   const sourceName = ctx.clientName || 'MCP client';
@@ -677,6 +705,9 @@ function callTool(userId, name, args = {}, ctx = {}) {
   if (name === 'save_note') {
     const text = String(args.text || '').trim().slice(0, 4000);
     if (!text) throw new Error('text is required');
+    if (toolRateLimited('save_note', userId, clientId)) {
+      throw new Error('rate limited: too many notes saved in the last minute');
+    }
     const id = rand(9);
     const kind = ['fact', 'preference', 'decision'].includes(args.kind) ? args.kind : 'fact';
     db.prepare('INSERT INTO notes VALUES (?, ?, ?, ?, ?, ?)')
@@ -719,6 +750,19 @@ function callTool(userId, name, args = {}, ctx = {}) {
     if (cc && !validEmail(cc)) throw new Error('cc must be a valid email address');
     if (!subject) throw new Error('subject is required');
     if (!body) throw new Error('body is required');
+    if (toolRateLimited('queue_email', userId, clientId)) {
+      throw new Error('rate limited: too many emails queued in the last minute');
+    }
+    // Cap the approval queue so a connected/compromised client cannot flood
+    // the user into rubber-stamping drafts.
+    const pendingCount = db.prepare(
+      "SELECT COUNT(*) AS c FROM actions WHERE user_id = ? AND status = 'pending'")
+      .get(userId).c;
+    if (pendingCount >= MAX_PENDING_ACTIONS) {
+      throw new Error(
+        `approval queue is full (${MAX_PENDING_ACTIONS} pending actions); ` +
+        'wait for the user to review them before queueing more');
+    }
     const id = rand(12);
     const payload = { to, subject, body, ...(cc ? { cc } : {}) };
     db.prepare('INSERT INTO actions (id, user_id, type, payload, status, result, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)')
@@ -751,7 +795,7 @@ function callTool(userId, name, args = {}, ctx = {}) {
     }
     const summary = String(args.summary || args.text || '').trim().slice(0, 4000);
     if (!summary) throw new Error('summary is required');
-    if (publishRateLimited(userId, clientId)) {
+    if (toolRateLimited('publish_event', userId, clientId)) {
       throw new Error('rate limited: too many events published in the last minute');
     }
     const entities = Array.isArray(args.entities)
@@ -819,11 +863,17 @@ function callTool(userId, name, args = {}, ctx = {}) {
       'SELECT * FROM events WHERE user_id = ? AND seq > ? ORDER BY seq ASC LIMIT 101')
       .all(userId, since);
     const truncated = rows.length > 100;
+    const returned = rows.slice(0, 100);
+    const latestSeq = currentSeq(userId);
     return {
       since_seq: since,
-      seq: currentSeq(userId),
+      // `seq` must be safe to resume from: when truncated it is the last
+      // returned event's seq, NOT the latest, or the client would skip the
+      // events between the two. `latest_seq` is informational only.
+      seq: truncated ? returned[returned.length - 1].seq : latestSeq,
+      latest_seq: latestSeq,
       truncated,
-      events: rows.slice(0, 100).map(eventSummary),
+      events: returned.map(eventSummary),
     };
   }
   throw new Error(`unknown tool: ${name}`);
@@ -877,7 +927,21 @@ async function handleMcp(req, res) {
 // Authenticated by a shared ADMIN_TOKEN env var, not OAuth: this is a
 // machine-to-machine channel for one trusted assistant polling for work
 // the user queued via queue_email. Unset token disables the API entirely.
-function adminAuthorized(req, res) {
+//
+// IMPORTANT: the server only queues drafts; it does not send anything and
+// cannot enforce human approval. Approval is enforced by the assistant
+// workflow that polls this API (show the exact draft, send only on the
+// user's explicit go-ahead, then complete the action).
+//
+// Set ADMIN_USER_EMAIL to scope this API to one account: pending then
+// returns only that user's actions and complete only works on theirs, so a
+// stranger who registers and queues an email can never reach the operator's
+// assistant (or their mailbox). Unset keeps the legacy all-users behaviour
+// and logs a startup warning.
+const adminUserEmail = () =>
+  String(process.env.ADMIN_USER_EMAIL || '').trim().toLowerCase() || null;
+
+function adminAuthorized(req, res, label) {
   const expected = process.env.ADMIN_TOKEN;
   if (!expected) {
     jsonError(res, 503, 'admin_disabled', 'ADMIN_TOKEN is not configured on this server');
@@ -890,15 +954,30 @@ function adminAuthorized(req, res) {
     jsonError(res, 401, 'unauthorized', 'a valid ADMIN_TOKEN bearer token is required');
     return false;
   }
+  // Presence: the assistant polling this API (rather than MCP) should still
+  // show as active on the dashboard. Tie it to the scoped admin user; with
+  // no ADMIN_USER_EMAIL there is no single user to attribute it to.
+  const email = adminUserEmail();
+  if (email) {
+    const user = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
+    if (user) touchPresence(user.id, 'admin:Muse', 'Muse (admin)', label || 'admin API');
+  }
   return true;
 }
 
 function handleAdminPending(req, res) {
-  if (!adminAuthorized(req, res)) return;
-  const rows = db.prepare(
-    `SELECT a.*, u.email AS user_email FROM actions a
-     JOIN users u ON u.id = a.user_id
-     WHERE a.status = 'pending' ORDER BY a.created_at ASC, a.rowid ASC`).all();
+  if (!adminAuthorized(req, res, 'GET /api/actions/pending')) return;
+  const email = adminUserEmail();
+  const rows = email
+    ? db.prepare(
+      `SELECT a.*, u.email AS user_email FROM actions a
+       JOIN users u ON u.id = a.user_id
+       WHERE a.status = 'pending' AND u.email = ?
+       ORDER BY a.created_at ASC, a.rowid ASC`).all(email)
+    : db.prepare(
+      `SELECT a.*, u.email AS user_email FROM actions a
+       JOIN users u ON u.id = a.user_id
+       WHERE a.status = 'pending' ORDER BY a.created_at ASC, a.rowid ASC`).all();
   send(res, 200, {
     actions: rows.map((row) => ({
       id: row.id, user_email: row.user_email, type: row.type, status: row.status,
@@ -908,7 +987,7 @@ function handleAdminPending(req, res) {
 }
 
 async function handleAdminComplete(req, res, id) {
-  if (!adminAuthorized(req, res)) return;
+  if (!adminAuthorized(req, res, 'POST /api/actions/:id/complete')) return;
   let body;
   try { body = await parseBody(req); } catch {
     return jsonError(res, 400, 'invalid_request', 'invalid JSON');
@@ -918,10 +997,28 @@ async function handleAdminComplete(req, res, id) {
     return jsonError(res, 400, 'invalid_request', "status must be 'done', 'rejected', or 'failed'");
   }
   const result = body.result == null ? null : String(body.result).slice(0, 4000);
-  const before = db.prepare('SELECT * FROM actions WHERE id = ?').get(id);
-  if (!before) return jsonError(res, 404, 'not_found', 'unknown action id');
-  db.prepare('UPDATE actions SET status = ?, result = ?, updated_at = ? WHERE id = ?')
+  const before = db.prepare(
+    `SELECT a.*, u.email AS user_email FROM actions a
+     JOIN users u ON u.id = a.user_id WHERE a.id = ?`).get(id);
+  const email = adminUserEmail();
+  // With ADMIN_USER_EMAIL set, another user's action is indistinguishable
+  // from a nonexistent one (404, no existence leak).
+  if (!before || (email && before.user_email !== email)) {
+    return jsonError(res, 404, 'not_found', 'unknown action id');
+  }
+  if (before.status !== 'pending') {
+    return jsonError(res, 409, 'already_completed',
+      `action is already ${before.status}; only pending actions can be completed`);
+  }
+  // Guard the transition atomically too, so a race cannot double-complete
+  // (and double-emit approval/execution events).
+  const updated = db.prepare(
+    "UPDATE actions SET status = ?, result = ?, updated_at = ? WHERE id = ? AND status = 'pending'")
     .run(status, result, now(), id);
+  if (!updated.changes) {
+    return jsonError(res, 409, 'already_completed',
+      'action was already completed; only pending actions can be completed');
+  }
   const row = db.prepare('SELECT * FROM actions WHERE id = ?').get(id);
   const payload = parsePayload(row);
   const basePayload = {
@@ -1392,6 +1489,12 @@ function handleStream(req, res, url) {
     return jsonError(res, 401, 'unauthorized',
       'sign in or present a memory:read bearer token');
   }
+  // Cap concurrent streams per user: each holds a socket + heartbeat, so an
+  // unbounded count is a cheap DoS on a small machine.
+  if ((streamClients.get(userId)?.size || 0) >= 5) {
+    return jsonError(res, 429, 'too_many_streams',
+      'too many live stream connections for this account (max 5)');
+  }
   const sinceParam = url.searchParams.get('since') ?? req.headers['last-event-id'];
   let since = Number(sinceParam);
   if (!Number.isInteger(since) || since < 0) since = currentSeq(userId);
@@ -1401,6 +1504,11 @@ function handleStream(req, res, url) {
     'cache-control': 'no-cache, no-transform',
     connection: 'keep-alive',
     'x-content-type-options': 'nosniff',
+    'x-frame-options': 'DENY',
+    'content-security-policy': "frame-ancestors 'none'",
+    ...((process.env.BASE_URL || '').startsWith('https://')
+      ? { 'strict-transport-security': 'max-age=31536000; includeSubDomains' }
+      : {}),
     'x-accel-buffering': 'no',
   });
   res.write(`: connected seq=${currentSeq(userId)}\n\n`);
@@ -1433,6 +1541,11 @@ function handleStream(req, res, url) {
 // ---------- Web pages ----------
 function authForm(kind, next, error = '') {
   const isLogin = kind === 'login';
+  if (!isLogin && signupsClosed()) {
+    return page('Sign-ups closed', `
+    <p>Sign-ups are currently closed. If you already have an account,
+    you can still <a href="/login">sign in</a>.</p>`);
+  }
   return page(isLogin ? 'Sign in' : 'Create account', `
     ${error ? `<p style="color:#b00">${esc(error)}</p>` : ''}
     <form method="post" action="/${kind}">
@@ -1444,10 +1557,22 @@ function authForm(kind, next, error = '') {
       <button>${isLogin ? 'Sign in' : 'Create account'}</button>
     </form>
     <p>${isLogin
-      ? `New here? <a href="/register?next=${encodeURIComponent(next || '/')}">Create an account</a>`
+      ? (signupsClosed() ? 'Sign-ups are currently closed.'
+        : `New here? <a href="/register?next=${encodeURIComponent(next || '/')}">Create an account</a>`)
       : `Already have an account? <a href="/login?next=${encodeURIComponent(next || '/')}">Sign in</a>`}</p>`);
 }
-const safeNext = (n) => (typeof n === 'string' && n.startsWith('/') && !n.startsWith('//') ? n : '/');
+// Only same-site absolute paths may be redirect targets. Reject
+// protocol-relative (//evil.example), backslash tricks (/\evil.example —
+// browsers treat \ as / in URLs, so this was an open redirect), and
+// control characters (header splitting / parser confusion).
+const safeNext = (n) => (
+  typeof n === 'string' &&
+  n.startsWith('/') &&
+  !n.startsWith('//') &&
+  !n.includes('\\') &&
+  !/[\u0000-\u001f\u007f]/.test(n)
+    ? n : '/');
+const signupsClosed = () => process.env.SIGNUPS_CLOSED === '1';
 
 async function handleAuthPost(req, res, kind) {
   if (rateLimited(req, kind)) return send(res, 429, page('Slow down', '<p>Too many attempts. Try again in a few minutes.</p>'));
@@ -1455,6 +1580,9 @@ async function handleAuthPost(req, res, kind) {
   const email = String(body.email || '').trim().toLowerCase();
   const password = String(body.password || '');
   const next = safeNext(body.next);
+  if (kind === 'register' && signupsClosed()) {
+    return send(res, 403, authForm(kind, next));
+  }
   if (kind === 'register') {
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || password.length < 10) {
       return send(res, 400, authForm(kind, next, 'Use a valid email and a password of at least 10 characters.'));
@@ -1488,7 +1616,7 @@ function handleHome(req, res) {
       <p>Add this MCP server URL in Claude (Customize → Connectors → Add custom connector)
       or ChatGPT (Plugins → Add custom MCP server):</p>
       <p><code>${esc(mcp)}</code></p></div>
-      <p><a href="/register">Create an account</a> · <a href="/login">Sign in</a></p>`));
+      <p>${signupsClosed() ? '' : '<a href="/register">Create an account</a> · '}<a href="/login">Sign in</a></p>`));
   }
   const notes = db.prepare('SELECT * FROM notes WHERE user_id = ? ORDER BY created_at DESC LIMIT 100').all(user.id);
   const projects = db.prepare('SELECT * FROM projects WHERE user_id = ? ORDER BY updated_at DESC').all(user.id);
@@ -1701,5 +1829,10 @@ export function createApp() {
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
+  if (process.env.ADMIN_TOKEN && !adminUserEmail()) {
+    console.warn('WARNING: ADMIN_TOKEN is set but ADMIN_USER_EMAIL is not — ' +
+      'the admin API will return EVERY user\'s queued actions. ' +
+      'Set ADMIN_USER_EMAIL to scope it to one account.');
+  }
   createApp().listen(PORT, () => console.log(`AI Bridge listening on :${PORT}`));
 }

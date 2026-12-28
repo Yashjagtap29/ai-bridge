@@ -82,17 +82,40 @@ queues a draft; the user's personal assistant polls the admin API, shows the
 draft to the user for approval, sends it, then marks the action complete.
 `list_actions` (`memory:read`) lets any connected assistant check status.
 
-Enable the admin API by setting a long random secret:
+Enable the admin API by setting a long random secret, and scope it to the
+operator's account:
 
 ```bash
 fly secrets set ADMIN_TOKEN=<long-random-string>
+fly secrets set ADMIN_USER_EMAIL=you@example.com
 ```
 
 Without `ADMIN_TOKEN` the admin routes return 503. With it, they require
-`Authorization: Bearer <ADMIN_TOKEN>`:
+`Authorization: Bearer <ADMIN_TOKEN>`.
+
+**Set `ADMIN_USER_EMAIL`.** When set, `GET /api/actions/pending` returns
+only that user's actions and `complete` only works on that user's actions
+(other users' ids return 404). Without it the API returns **every** user's
+queued drafts — anyone who registers and calls `queue_email` could put a
+draft in front of the operator's assistant, to be approved and sent from
+the operator's mailbox. The server logs a startup warning in that state.
+For a private deployment, also consider `SIGNUPS_CLOSED=1`, which refuses
+new registrations while existing users can still sign in.
+
+**Approval is a workflow rule, not a server guarantee.** The server only
+queues drafts; it never sends anything and cannot enforce human approval.
+Approval is enforced by the assistant process polling this API: it must
+show the user the exact draft and recipient, send only on explicit
+approval, then complete the action. Any assistant that auto-approves
+breaks the guarantee, so keep that step inviolable.
+
+Authenticated admin calls also record presence for the `ADMIN_USER_EMAIL`
+account as `Muse (admin)`, so the dashboard shows the assistant as active
+while it polls.
 
 ```bash
-# Pending actions across users (id, user_email, type, payload, timestamps)
+# Pending actions for the ADMIN_USER_EMAIL account
+# (id, user_email, type, payload, timestamps)
 curl -H "Authorization: Bearer $ADMIN_TOKEN" https://<origin>/api/actions/pending
 
 # After approval + sending (or rejection/failure):
@@ -102,8 +125,13 @@ curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
   https://<origin>/api/actions/<id>/complete
 ```
 
-`status` is one of `done`, `rejected`, `failed`. Never send a queued email
+`status` is one of `done`, `rejected`, `failed`. Only `pending` actions
+can be completed: completing an already done/rejected/failed action
+returns 409 and emits no duplicate events. Never send a queued email
 without the user's explicit approval of the exact draft and recipient.
+Write tools are abuse-capped: `save_note`, `queue_email`, and
+`publish_event` allow 60 calls/min per client, and each user may have at
+most 20 pending actions.
 
 ## Import your past (ChatGPT / Claude exports)
 
@@ -152,11 +180,16 @@ re-consent:
   presence}`. Tool description tells models to call this first and publish
   decisions/facts as they happen.
 - `what_changed` (`memory:read`): `{since_seq}` → `{since_seq, seq,
-  truncated, events[≤100, oldest first]}`.
+  latest_seq, truncated, events[≤100, oldest first]}`. `seq` is safe to
+  resume from: when `truncated` is true it is the last returned event's
+  seq (call again with `since_seq` = it for the next page), while
+  `latest_seq` is the newest seq overall and must not be used to resume
+  past a truncated page.
 
 Presence: any authenticated MCP call upserts `(user, client)` with the
-client name and last tool; states are active (<2 min), idle (<30 min),
-away. No heartbeat events are written to the log.
+client name and last tool; authenticated admin API calls upsert
+`Muse (admin)` for the `ADMIN_USER_EMAIL` account. States are active
+(<2 min), idle (<30 min), away. No heartbeat events are written to the log.
 
 Live stream (server-sent events):
 
@@ -173,6 +206,11 @@ curl -N -H "Authorization: Bearer <access-token>" \
 The dashboard "Live" section shows presence, open-approval count, and a
 timeline that prepends new events via `EventSource` (with a pause button;
 events buffer while paused).
+
+Rate limits key on the `Fly-Client-IP` header when present (Fly sets and
+strips it), falling back to the socket address — behind Fly's proxy the
+socket address is the proxy, which would collapse all visitors into one
+rate-limit bucket. Concurrent live streams are capped at 5 per user.
 
 Limits: fan-out is **in-process**, so the live stream assumes a **single
 server instance** — running multiple machines would need Postgres/Redis

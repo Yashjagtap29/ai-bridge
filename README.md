@@ -30,7 +30,9 @@ audit are views over it.
   `add_project`, scoped per user with read/write permissions.
 - **Action queue** — ask Claude to send an email and it calls
   `queue_email`; your assistant shows you the exact draft, you approve,
-  it sends. Nothing outward-facing happens without human approval.
+  it sends. The server only queues drafts and never sends anything itself;
+  human approval is enforced by the assistant workflow that polls the
+  queue, not by the server.
 - **Import your past** — upload a ChatGPT or Claude export ZIP; candidate
   memories are extracted for your review before anything is saved, and the
   raw export is discarded.
@@ -47,7 +49,7 @@ audit are views over it.
   can subscribe; Claude/ChatGPT get latest state on every tool call
   (consumer apps can't receive pushes — anyone promising otherwise is
   overselling).
-- **Tests:** 11 end-to-end tests covering OAuth, isolation, PKCE, the
+- **Tests:** 19 end-to-end tests covering OAuth, isolation, PKCE, the
   action queue, import, the event log, presence, and the live stream.
 
 ## Connect Claude
@@ -64,7 +66,7 @@ OAuth. (Plan availability for custom MCP servers varies.)
 
 ```bash
 cd hosted
-npm test     # 11 tests
+npm test     # 19 tests
 npm start    # node app.mjs
 ```
 
@@ -77,7 +79,9 @@ HTTPS origin (`BASE_URL`) and a persistent volume for SQLite.
   no official API for that.
 - It does **not** turn a ChatGPT Plus / Claude Pro subscription into API
   access. Subscriptions and API billing are separate.
-- It never sends, messages, or pays without human approval, and user
+- The server itself never sends, messages, or pays — it only queues
+  drafts for an assistant to act on after human approval (a workflow
+  rule the assistant must honour; the server cannot enforce it). User
   memory is never used for training.
 
 ## Roadmap
