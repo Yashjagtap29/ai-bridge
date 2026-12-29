@@ -12,7 +12,7 @@ The app is a single Node process with a SQLite database. It needs:
 ## Option A: Fly.io (container + volume)
 
 App names are global on Fly.io, so `ai-bridge` in fly.toml will almost
-certainly be taken — pick a unique name first (e.g. `yash-ai-bridge`),
+certainly be taken — pick a unique name first (e.g. `synq-live`),
 put it in fly.toml's `app =`, and use that same name in `BASE_URL`.
 `BASE_URL` must be set before the first deploy, because OAuth tokens are
 bound to it.

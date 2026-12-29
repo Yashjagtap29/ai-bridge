@@ -1,9 +1,9 @@
-# fly.toml app configuration file generated for yash-ai-bridge on 2026-12-25T12:13:48+05:30
+# fly.toml app configuration for synq-live
 #
 # See https://docs.fly.io/reference/configuration for information about how to use this file.
 #
 
-app = 'yash-ai-bridge'
+app = 'synq-live'
 primary_region = 'sin'
 
 [build]

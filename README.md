@@ -4,8 +4,8 @@
 ChatGPT understand the same things, at the same time, and you never
 re-explain yourself again.
 
-Live demo: https://yash-ai-bridge.fly.dev · MCP endpoint:
-`https://yash-ai-bridge.fly.dev/mcp`
+Live demo: https://synq-live.fly.dev · MCP endpoint:
+`https://synq-live.fly.dev/mcp`
 
 ## The problem
 
@@ -55,7 +55,7 @@ audit are views over it.
 ## Connect Claude
 
 Customize → Connectors → Add custom connector →
-`https://yash-ai-bridge.fly.dev/mcp`
+`https://synq-live.fly.dev/mcp`
 
 ## Connect ChatGPT
 
